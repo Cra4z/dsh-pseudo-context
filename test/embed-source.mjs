@@ -17,6 +17,7 @@ import { join } from 'node:path'
 import { ArchiveStore } from '../lib/store.js'
 import { EmbeddingClient } from '../lib/embed.js'
 import { cosineTopK, normalize } from '../lib/index.js'
+import { tempDir, trackClose, cleanup } from './temp.mjs'
 
 let pass = 0
 let fail = 0
@@ -25,8 +26,9 @@ function check(label, ok, detail) {
   else { fail++; console.log(`  FAIL ${label}${detail === undefined ? '' : ` — ${detail}`}`) }
 }
 
-const dir = await mkdtemp(join(tmpdir(), 'pc-src-'))
+const dir = tempDir('pc-src-')
 const store = await new ArchiveStore(dir).open()
+trackClose(dir, () => store.close())
 
 console.log('== 1. source label identifies the space ==')
 {
@@ -123,8 +125,9 @@ console.log('\n== 5. rows without a source are still readable ==')
   // Pre-migration archives have vectors but no label. They must not become
   // invisible: loadVectors(null) returns them, which is what recall uses when
   // the archive has no labels at all.
-  const dir2 = await mkdtemp(join(tmpdir(), 'pc-src2-'))
+  const dir2 = tempDir('pc-src2-')
   const s2 = await new ArchiveStore(dir2).open()
+  trackClose(dir2, () => s2.close())
   await s2.put({
     sessionId: 's3', turn: 1, step: 1, chunkId: 0,
     text: 'legacy chunk without a source label', tokenStart: 0,
@@ -141,8 +144,9 @@ console.log('\n== 5. rows without a source are still readable ==')
 
 console.log('\n== 6. mixed widths cannot corrupt the matrix ==')
 {
-  const dir3 = await mkdtemp(join(tmpdir(), 'pc-src3-'))
+  const dir3 = tempDir('pc-src3-')
   const s3 = await new ArchiveStore(dir3).open()
+  trackClose(dir3, () => s3.close())
   await s3.put({
     sessionId: 's4', turn: 1, step: 1, chunkId: 0,
     text: 'four-dim chunk', tokenStart: 0,
@@ -174,7 +178,7 @@ console.log('\n== 7. cache is keyed by source ==')
 }
 
 await rm(dir, { recursive: true, force: true }).catch(() => {})
-store.close?.()
+cleanup()
 
 console.log(`\n${'='.repeat(52)}`)
 console.log(`通过 ${pass} / 失败 ${fail}`)

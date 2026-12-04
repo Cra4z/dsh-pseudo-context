@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ArchiveStore } from '../lib/store.js'
 import { EmbeddingClient } from '../lib/embed.js'
+import { tempDir, trackClose, cleanup } from './temp.mjs'
 
 let pass = 0
 let fail = 0
@@ -26,8 +27,14 @@ function check(label, ok, detail) {
   else { fail++; console.log(`  FAIL ${label}${detail === undefined ? '' : ` — ${detail}`}`) }
 }
 
-const dir = await mkdtemp(join(tmpdir(), 'pc-vec-'))
+// Registered for removal on exit, not just after the last assertion: this file
+// ends with `process.exit()`, which abandons any pending promise, so an
+// `await rm(...)` placed just before it is not guaranteed to run.
+const dir = tempDir('pc-vec-')
 const store = await new ArchiveStore(dir).open()
+// Windows cannot unlink an open SQLite file, so the handle must be released
+// before the exit handler removes the directory.
+trackClose(dir, () => store.close())
 
 console.log('== 1. put 存下传入的 vector ==')
 {
@@ -180,8 +187,9 @@ console.log('\n== 6. 混合维度不污染向量表 ==')
     `${vecs.keys.length} keys, ${vecs.matrix.length} floats, dim ${vecs.dim}`)
 }
 
-await rm(dir, { recursive: true, force: true }).catch(() => {})
-store.close?.()
+// Explicit, while handles can still be released. The exit handler cannot
+// do this on Windows: it runs before the OS frees the SQLite file.
+cleanup()
 
 console.log(`\n${'='.repeat(52)}`)
 console.log(`通过 ${pass} / 失败 ${fail}`)

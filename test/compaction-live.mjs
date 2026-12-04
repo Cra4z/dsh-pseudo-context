@@ -17,7 +17,8 @@
  */
 
 import { loadCordis } from './cordis-loader.mjs'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { tempDir, trackClose, cleanup } from './temp.mjs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -39,7 +40,7 @@ if (loaded === null) {
 const { Context, Service } = loaded.cordis
 const plugin = await import('../index.js')
 
-const dir = mkdtempSync(join(tmpdir(), 'pc-e2e-'))
+const dir = tempDir('pc-e2e-')
 
 /** Exactly the shape of BasicCompactionEngine: summarize on the prototype. */
 class Engine extends Service {
@@ -145,6 +146,9 @@ console.log('\n== 6. 归档内容真的能取回 ==')
 {
   const { ArchiveStore } = await import('../lib/store.js')
   const store = await new ArchiveStore(dir).open()
+// Registered so the exit handler can close the SQLite handle before removing
+// the directory; Windows refuses to unlink an open file.
+trackClose(dir, () => store.close())
   const keys = store.keysForSession('session-abc')
   check('归档里有该会话的槽位', keys.size > 0, String(keys.size))
   let found = false
@@ -156,7 +160,10 @@ console.log('\n== 6. 归档内容真的能取回 ==')
   store.close()
 }
 
-try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch {}
+// The store lives inside apply(), so it is closed through the context.
+// An open SQLite handle makes the directory unremovable on Windows.
+ctx.pseudoContextStore?.close?.()
+cleanup()
 loaded.cleanup()
 
 console.log('\n' + '='.repeat(52))

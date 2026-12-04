@@ -16,7 +16,8 @@
 
 import { loadCordis } from './cordis-loader.mjs'
 import { apply, Config } from '../index.js'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { tempDir, trackClose, cleanup, releaseTempDir } from './temp.mjs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -36,7 +37,7 @@ if (loaded === null) {
 }
 const { Context, Service } = loaded.cordis
 
-const dir = mkdtempSync(join(tmpdir(), 'pc-order-'))
+const dir = tempDir('pc-order-')
 
 const ctx = new Context()
 ctx.provide('tools', { register() { return () => {} } })
@@ -114,7 +115,7 @@ console.log('\n== 5b. 即使 inject 从不触发，event 路径也能救场 ==')
   // Break the deferred path on purpose, keeping only the event one.
   ctx2.inject = () => { /* never fires, like production */ }
 
-  const dir2 = mkdtempSync(join(tmpdir(), 'pc-noinject-'))
+  const dir2 = tempDir('pc-noinject-')
   const cfg2 = Config['~standard'].validate({
     storeDir: dir2, enabled: true, hijackCompaction: true, modelFreeCompaction: true,
   })
@@ -135,12 +136,23 @@ console.log('\n== 5b. 即使 inject 从不触发，event 路径也能救场 ==')
   check('inject 失效时零 LLM 调用', e2.calls === 0, `calls=${e2.calls}`)
   const st2 = JSON.parse(readFileSync(join(dir2, 'compaction-hook.json'), 'utf8'))
   check('由 event 路径安装', st2.via === 'event', JSON.stringify(st2))
-  try { rmSync(dir2, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch {}
+  // Close the store apply() created before removing the directory: an open
+  // SQLite handle makes the directory unremovable on Windows. Only stop
+  // tracking it if the removal actually succeeded — otherwise leave it for the
+  // exit handler to retry.
+  ctx2.pseudoContextStore?.close?.()
+  try {
+    rmSync(dir2, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    releaseTempDir(dir2)
+  } catch {
+    // Still locked; `cleanup()` will try again at exit.
+  }
 }
 
 console.log('\n== 6. 归档确实写入了该会话 ==')
 const { ArchiveStore } = await import('../lib/store.js')
 const store = await new ArchiveStore(dir).open()
+trackClose(dir, () => store.close())
 const keys = store.keysForSession('sess-1')
 check('有槽位', keys.size > 0, String(keys.size))
 let found = false
@@ -151,7 +163,9 @@ for (const k of keys) {
 check('能取回原文', found)
 store.close()
 
-try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch {}
+// Both contexts created a store; close them before removing the dirs.
+ctx.pseudoContextStore?.close?.()
+cleanup()
 loaded.cleanup()
 
 console.log('\n' + '='.repeat(52))
