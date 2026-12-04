@@ -1,0 +1,11 @@
+{
+  "meta": {
+    "title": "Pseudo-context",
+    "description": "Archive every turn verbatim and recall it after the context window has moved on. Nothing is summarized away.",
+    "detail": "docs/DETAIL.md"
+  },
+  "tool": {
+    "recall_context": "Search archived turns and return their original text",
+    "recall_index": "List what the archive contains"
+  }
+}

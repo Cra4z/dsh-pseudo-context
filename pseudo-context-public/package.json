@@ -1,0 +1,57 @@
+{
+  "name": "dsh-pseudo-context",
+  "version": "0.1.0",
+  "description": "Lossless out-of-window memory for DeepSeek Harness: archive every turn verbatim, recall on demand.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "memory",
+    "context",
+    "compaction",
+    "lossless",
+    "archive",
+    "recall",
+    "rag"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "DEVLOG.md"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "test": "node tools/run-tests.mjs",
+    "test:one": "node",
+    "audit": "node tools/audit.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "comment": "The host package @deepseek-ai/dsh-compaction-basic is resolved at runtime from apply() via dynamic import, not a static dependency: a static import would make this plugin unloadable anywhere that package is absent. Everything else is dependency-free; SQLite comes from node:sqlite, so there is nothing to install.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Cra4z/dsh-pseudo-context.git"
+  },
+  "author": "Cra4z",
+  "bugs": {
+    "url": "https://github.com/Cra4z/dsh-pseudo-context/issues"
+  },
+  "homepage": "https://github.com/Cra4z/dsh-pseudo-context#readme"
+}

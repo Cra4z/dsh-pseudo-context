@@ -1,0 +1,30 @@
+# Dependencies (none are required, but keep the usual suspects out)
+node_modules/
+.pnpm-store/
+
+# Runtime state — never commit an archive or an index
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+archive/
+data/
+*.jsonl
+compaction-hook.json
+
+# Scratch
+*.log
+tmp/
+scratch/
+_p.mjs
+*.corrupt-backup
+*.bak
+*.orig
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp

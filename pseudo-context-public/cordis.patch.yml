@@ -1,0 +1,12 @@
+- insert:
+    - id: dsh-pseudo-context
+      name: 'dsh-pseudo-context'
+      config:
+        enabled: true
+        storeDir: ''
+        recallK: 8
+        finalK: 3
+        autoArchive: true
+        maxChunkChars: 2000
+        hijackCompaction: true
+        modelFreeCompaction: true

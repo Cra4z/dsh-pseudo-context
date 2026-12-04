@@ -1,0 +1,10 @@
+# Normalize line endings on commit so a Windows checkout and a Linux CI
+# produce identical files. Without this, `git status` is noisy after any clone
+# and diffs show whole-file changes that are really just CRLF.
+* text=auto eol=lf
+
+# These are generated or binary; leave them byte-exact.
+*.svg text
+*.png binary
+*.jpg binary
+*.db binary

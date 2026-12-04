@@ -1,0 +1,11 @@
+{
+  "meta": {
+    "title": "伪上下文",
+    "description": "把每一轮对话原样归档，窗口滚过去之后仍能按需取回原文，不做任何摘要。",
+    "detail": "docs/DETAIL.md"
+  },
+  "tool": {
+    "recall_context": "检索已归档的轮次并返回原文",
+    "recall_index": "列出归档里有什么"
+  }
+}
