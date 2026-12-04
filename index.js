@@ -435,6 +435,22 @@ export async function apply(ctx, config) {
 
   ctx.effect(() => () => store.close())
 
+  // Expose the store on the context so tests and diagnostic tools can close it.
+  //
+  // `ctx.effect` already arranges the close on dispose, but that only runs when
+  // the host disposes the context — a test that builds a `Context` and exits
+  // never gets there, leaving `slots.db` open. On Windows an open handle makes
+  // the directory unremovable, so the test leaves a temp directory behind on
+  // every run (measured: three per suite run before this).
+  //
+  // Attaching it is also what makes `tools/*.mjs` able to inspect a live store
+  // instead of guessing at paths.
+  try {
+    ctx.pseudoContextStore = store
+  } catch {
+    // A frozen context is not a reason to fail activation.
+  }
+
   // ---------------------------------------------------------------- archive
 
   /**

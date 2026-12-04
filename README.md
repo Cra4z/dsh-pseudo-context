@@ -234,7 +234,7 @@ still starts.
 ## Development
 
 ```bash
-npm test              # 464 assertions across 18 files
+npm test              # 464 assertions across 19 files
 node tools/check.mjs  # is it actually hijacking compaction?
 ```
 

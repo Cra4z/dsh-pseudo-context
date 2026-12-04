@@ -10,6 +10,95 @@ next person avoids repeating it.
 
 ---
 
+## 2026-12-04 — Every test run leaked a temp directory
+
+### Symptom
+
+Found by accident while cleaning up something else: `%TEMP%` held **201
+directories named `pc-*`, 4.9 MB**, accumulated over about a day of development.
+Nothing reported it. The tests passed.
+
+### Evidence
+
+```
+pc-e2e-*       51   from compaction-live.mjs
+pc-order-*     61   from compaction-order.mjs
+pc-noinject-* 105   from compaction-order.mjs
+pc-vec-*        9   from vector-write.mjs
+pc-src*        12   from embed-source.mjs
+pc-scope-*      3   from cordis-loader.mjs
+```
+
+Each contained one `slots.db`. Measuring before/after a single test file
+identified which file leaked how many per run.
+
+### Root cause
+
+Three distinct bugs, in order of how much they mattered:
+
+1. **`process.exit()` abandons pending async work.** Tests that ended with
+   `await rm(dir); process.exit(...)` looked correct and were not: the `await`
+   is scheduled, then `exit` kills the process before it runs.
+
+2. **The obvious fix does not work on Windows.** Moving the removal into
+   `process.on('exit', () => rmSync(...))` still failed, because `exit`
+   listeners run *before* the OS releases file handles. With `slots.db` open,
+   `rmSync` threw `EBUSY`; the handler swallowed it and the directory survived.
+   Verified directly: the handler ran, `existsSync(dir)` was still `true`.
+
+3. **`apply()` creates a store the test cannot reach.** `compaction-live` and
+   `compaction-order` build a `Context`, call `apply()`, and never dispose it.
+   The plugin registers `ctx.effect(() => () => store.close())`, but a test that
+   calls `process.exit()` never triggers that effect, so the handle stayed open.
+
+### Fix
+
+`test/temp.mjs` provides `tempDir()`, `trackClose()`, and an explicit
+`cleanup()` that closes handles **then** removes. Tests call `cleanup()` while
+the process is still alive — the only moment Windows permits the unlink.
+
+`index.js` now attaches the store to the context:
+
+```js
+ctx.pseudoContextStore = store
+```
+
+so a test (or a diagnostic tool) can close it. That is also what makes
+`tools/*.mjs` able to inspect a live store rather than guessing at paths.
+
+A `process.on('exit')` sweep remains as a fallback for the no-open-handle case
+and for Ctrl-C, but it is no longer the mechanism relied on.
+
+### What the initial diagnosis got wrong
+
+Four attempts, each disproved by measurement:
+
+| # | Fix attempted | Why it failed |
+|---|---|---|
+| 1 | Add `await rm()` before `process.exit()` | `exit` abandons it |
+| 2 | Move removal into an `exit` handler | Runs before handles are released |
+| 3 | Install the handler at module load instead of lazily | Ordering was never the problem |
+| 4 | Add a closer and retry in the exit handler | Still inside `exit`, still too early |
+
+The measurement that actually located the cause was printing
+`existsSync(dir)` from inside the exit handler. It answered "is the sweep
+running" and "did it succeed" separately, which no amount of reading the code
+had done.
+
+**A cleanup that cannot be observed is not known to work.** Every one of these
+four attempts looked correct in review and none of them cleaned anything.
+
+### Verification
+
+```
+19 files, 464 pass, 0 fail
+leftover after full suite: 0
+```
+
+Before the fix, one suite run left 3 directories. Over this session, 201.
+
+---
+
 ## 2026-12-04 — Two embedders, one vector matrix
 
 ### Symptom
