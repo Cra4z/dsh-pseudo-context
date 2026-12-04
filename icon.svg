@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Pseudo-context">
+  <title>Pseudo-context</title>
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="1" stop-color="#8b5cf6"/>
+    </linearGradient>
+  </defs>
+  <!-- solid window: what the model can see -->
+  <rect x="6" y="12" width="26" height="40" rx="4" fill="url(#g)" opacity="0.95"/>
+  <!-- dashed extension: the archive beyond the window -->
+  <rect x="34" y="12" width="24" height="40" rx="4" fill="none" stroke="#8b5cf6" stroke-width="2.5" stroke-dasharray="5 4"/>
+  <!-- recall arrow pulling text back into the window -->
+  <path d="M52 32 H38" stroke="#8b5cf6" stroke-width="2.5" stroke-linecap="round" fill="none"/>
+  <path d="M42 27 L37 32 L42 37" stroke="#8b5cf6" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <!-- text lines inside the window -->
+  <g stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" opacity="0.9">
+    <line x1="12" y1="22" x2="26" y2="22"/>
+    <line x1="12" y1="30" x2="26" y2="30"/>
+    <line x1="12" y1="38" x2="22" y2="38"/>
+  </g>
+</svg>
