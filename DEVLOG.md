@@ -10,6 +10,172 @@ next person avoids repeating it.
 
 ---
 
+## 2026-12-05 — 74% of an archive was the system prompt
+
+### Symptom
+
+A user compacted a session eight times and asked whether the result was healthy.
+The archive verified perfectly — 75/75 checksums, turns 0–17 with no gaps, every
+chunk readable — and was still mostly garbage.
+
+### Evidence
+
+```
+session-eafb3619…   77,391 chars total
+  turn 0            56,972 chars   73.6%
+  turns 1–17        20,419 chars   26.4%
+```
+
+Turn 0 held 50 chunks: the system prompt, injected `<system-reminder>` blocks,
+`Time sampled` stamps, a replayed compaction checkpoint, and 12,306 characters of
+a `glob` result listing 442 paths. Recall would surface a slice of a directory
+tree where the user had asked about a decision.
+
+The existing filter was supposed to handle this. It caught 5 of 59 — and 0 of
+565 in later turns, where it worked perfectly. The difference was not the turn
+number: `splitChunks` had already cut the machinery into 2,000-character pieces,
+so only the first piece still began with `<system-reminder>`.
+
+### Root cause
+
+Three layers, each invisible from the layer above:
+
+1. **Filtering happened per message, not per block.** A user turn carrying a
+   `<system-reminder>` block plus a real question was judged by the joined
+   string's prefix.
+
+2. **The system prompt is not one block.** It arrived as four siblings —
+   "You are an AI agent…", "Track every background job id…", "Start independent
+   delegations…", "The runtime context names…". Only the first matches a prefix
+   rule, so per-block filtering kept three of four.
+
+3. **A spilled listing has no distinguishing prefix.** Continuation chunks begin
+   mid-path, e.g. `vise_re\ilspy\ProDataGrid…`, so no prefix rule can catch them.
+
+### Fix
+
+`isMachinery()` in `lib/chunker.js`, applied per block in `blocksToText`:
+
+- anchored prefixes for the known kinds;
+- `isInstructionMessage` — if the opening block is the agent's instructions *and
+  no later text block is real*, drop the message whole;
+- `looksLikeListing` — drop text where ≥80% of lines are bare paths.
+
+### What the initial diagnosis got wrong
+
+Three attempts, two of which deleted real data:
+
+| # | Fix attempted | Result |
+|---|---|---|
+| 1 | Add prefixes for the four prompt paragraphs | Missed the mid-path listing chunks |
+| 2 | Drop the message when its first block is the prompt | **Deleted a real question** that followed the prompt |
+| 3 | `looksLikeListing` matching any `a\b` pair | **Dropped 17 chunks of source code** |
+
+Attempt 3 is the one worth recording. Source code is full of backslashes —
+escapes, JSON strings, regexes — so `"/)) {\n if (cur && cur.length…"` looked like
+a path. The rule now requires no `{ } ( ) = ; < >` on the line and a file
+extension at the end, and the tests include a JSON fragment, a PowerShell command
+and a JS brace block specifically to keep it honest.
+
+Attempt 2 failed the opposite way: a turn can open with the system prompt and
+*then* ask a real question. The rule now requires that **nothing else** in the
+message is real text.
+
+Both were caught by tests written from the real archive, not by review.
+
+### Verification
+
+```
+20 files, 532 pass, 0 fail
+
+whole archive : 927,878 -> 880,812 chars  (-5.1%, 26 chunks dropped)
+target session:  77,398 ->  36,521 chars  (-52.8%, 22 chunks dropped)
+
+chunks dropped that begin with 用户： or 助手：   0
+```
+
+That last number is the one that matters. A filter that removes 52.8% of a
+session is only safe if it removes nothing that was said.
+
+---
+
+## 2026-12-05 — Recall was spending 42% of its tokens on commands
+
+### Symptom
+
+User report: recall returns mostly tool output, so it is expensive and burns
+tokens. The natural reading was "tool results dominate the archive."
+
+### Evidence
+
+Measured the archive directly (448 rows, 643,727 chars):
+
+```
+prose             351,454 chars   54.6%
+tool-call lines   289,716 chars   45.0%
+tool-result lines       0 chars    0.0%
+```
+
+The first assumption was wrong twice over:
+
+- **Tool results are not in the archive at all.** `collectTurn` reads only
+  `user/message` and `assistant/message` events; tool output is recorded
+  elsewhere, so `blocksToText`'s `tool_result` branch has never run in
+  production. 0 of 611 chunks contain `[result]`.
+- **What is there is tool *arguments*** — the JSON of every command, complete
+  with escaped quotes and newlines.
+
+The worst real case: one chunk of 18,998 chars (~5,937 tokens) where 14 tool
+calls accounted for 18,762 chars and the actual content was 316 chars of
+conclusions. A recall of that chunk spent 98% of its budget on commands.
+
+### Root cause
+
+Nothing was broken. Archiving tool arguments is correct — the archive promises
+losslessness, and the arguments are part of what happened. The defect was
+**rendering the whole chunk into the tool result**, with no way to ask for less.
+
+A recalled command shows what was *attempted*, not what was *learned*. Re-reading
+a 900-character PowerShell one-liner does not answer "what did we decide" or
+"what was the error".
+
+### Fix
+
+`lib/render.js` splits a chunk into prose and tool lines at **render** time.
+`recall_context` gained `detail`:
+
+- `prose` (default) — drops tool-call lines, appends `[+ N tool call(s), M chars
+  omitted — pass detail:'full' to include them]`, plus a summary line after all
+  results.
+- `full` — the chunk byte-for-byte.
+
+Measured on the real archive: **42.1% reduction** (643,727 → 373,000 chars),
+~567 tokens saved per `k=3` recall.
+
+### Why elision is at render time, not write time
+
+Truncating on write would have been simpler and would have broken the one thing
+this project promises. The archive keeps every byte; only the view is narrowed.
+That is also why `detail: 'full'` can be offered at all.
+
+### The failure mode guarded against
+
+Silent omission. A chunk that comes back looking complete but is missing its
+commands is worse than an expensive one, because the caller cannot know to ask
+for more. Every elision is counted and announced, and there is a test for the
+pathological case where a chunk is *only* tool calls — that must return the
+marker, never an empty string.
+
+### Verification
+
+```
+19 files, 490 pass, 0 fail
+reduction on real archive: 42.1%
+worst-case chunk: 18,998 -> 316 chars
+```
+
+---
+
 ## 2026-12-04 — Every test run leaked a temp directory
 
 ### Symptom

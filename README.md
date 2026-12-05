@@ -181,6 +181,28 @@ original text.
 Returns verbatim text with its turn number. Works with natural language or
 keywords.
 
+By default tool-call lines are omitted and replaced with a marker saying how much
+was withheld:
+
+```
+--- turn 12 · score 0.847 ---
+旧数据是 21:32–21:44 的残留。现在验证召回。
+[+ 2 tool call(s), 3,140 chars omitted — pass detail:'full' to include them]
+```
+
+This matters because tool-call arguments are **42% of the archive** (measured:
+270,727 of 643,727 chars) and almost never answer the question. A recalled
+command records what was attempted, not what was learned. Omitting them takes a
+typical `k=3` recall from ~1,350 to ~780 tokens.
+
+Nothing is lost: the archive keeps every byte, and `detail: "full"` returns the
+chunk untouched. The elision happens when rendering a result, never when writing
+one.
+
+```jsonc
+{ "query": "the exact pwsh command that cleared the orphan slots", "detail": "full" }
+```
+
 ### `recall_index`
 
 List what is archived: chunk counts, turn ranges, and recent chunk previews. Use
@@ -210,6 +232,33 @@ Archiving is **incremental**. A chunk is written once; re-compacting an
 overlapping span does not duplicate it. Measured on a real session: 320 chunks,
 0.6% overlap, and that overlap predates the dedupe guard.
 
+## What is not archived
+
+Harness machinery is dropped before it reaches the archive: the agent's own
+instructions, injected `<system-reminder>` blocks, `Time sampled` stamps,
+compaction checkpoints replayed as context, and spilled tool output such as a
+`glob` that expands to 442 paths.
+
+This is not an optimization. Measured on one real session, **56,972 of its 77,391
+archived characters (73.6%)** were machinery — mostly the system prompt arriving
+as four sibling blocks plus a 12,306-character directory listing. Recall would
+have returned a slice of that instead of the decision the user asked about.
+
+Two rules keep it from overreaching:
+
+- **Instructions are dropped as a message, not block by block.** The prompt
+  arrives as several blocks and only the first is distinctive, so filtering
+  individually kept three of the four.
+- **A question that shares a message with machinery survives.** If any text block
+  is not machinery, the message is kept and only the machinery blocks go. A turn
+  that opens with the system prompt and then asks something real keeps the
+  question.
+
+Source code is never mistaken for a path listing: a line counts as a path only if
+it has no `{ } ( ) = ; < >` and ends in a file extension. An earlier version of
+that rule dropped 17 chunks of real source, which is why the tests include JSON
+fragments, PowerShell commands and JS braces.
+
 ## Conversation isolation
 
 Recall is **fail-closed**. If the plugin cannot determine which conversation a
@@ -234,7 +283,7 @@ still starts.
 ## Development
 
 ```bash
-npm test              # 464 assertions across 19 files
+npm test              # 532 assertions across 20 files
 node tools/check.mjs  # is it actually hijacking compaction?
 ```
 
