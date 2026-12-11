@@ -103,7 +103,61 @@ Every option is optional. The defaults work.
 | `finalK` | `3` | Chunks actually returned to the model |
 | `maxChunkChars` | `2000` | Split chunks larger than this on paragraph boundaries |
 | `maxInjectChars` | `4000` | Cap on characters injected by automatic recall |
+| `recallLevel` | `'auto'` | How hard the model is pushed to consult the archive — see below |
 | `compactionConfig` | `{}` | Passed straight to the compaction backend |
+
+### Recall effort (`recallLevel`)
+
+An archive nobody consults is not a memory. `recallLevel` decides how hard the
+model is pushed to look things up, and it has two halves:
+
+- a **ceiling** — the most lookups allowed in a window of turns;
+- a **floor** — the fewest, which is *required* rather than suggested.
+
+The ceiling is what you set. The floor comes from the conversation's **reasoning
+effort**, so it rises on its own when the task is harder.
+
+| Level | Ceiling | Floor (from reasoning effort) |
+|---|---|---|
+| `off` | none | none — the tools stay available, nothing is required |
+| `low` | 1 per 10 turns | 0 |
+| `medium` | 2 per 10 turns | 1 at `medium` reasoning |
+| `high` | 3 per 10 turns | 1 at `high` reasoning |
+| `max` | 1 per turn | 2 at `max` reasoning |
+
+The default is `auto`: both halves follow the reasoning effort you already picked
+in the model picker. **Raising the reasoning level therefore raises recall even
+if you forget this setting** — and a hard task is exactly when a misremembered
+detail does the most damage.
+
+The floor exists because a ceiling alone is satisfied by never looking. A model
+that never consults the archive never errors; it just drifts, plausibly and
+wrongly, and the user has no way to notice.
+
+**Why the levels are named after the reasoning ladder.** DSH already asks how
+hard a turn should work. Inventing a second vocabulary for recall would make you
+keep two scales consistent by hand, and the right answer is almost always "the
+same as the effort I just picked".
+
+**What the model is told.** A budget, not a behaviour. Earlier designs described
+*when* to recall — "when you are unsure", "when the answer is not in context" —
+which asks the model to inspect its own knowledge. A compacted model does not
+feel a gap; it feels a question and produces an answer, and being wrong feels
+exactly like being right. Any trigger keyed on that feeling fails precisely where
+it is needed. A number it can count against does not.
+
+The model sees its remaining allowance on every `recall_context` call, plus how
+much of the floor it still owes. It is never asked to judge its own confidence.
+
+### Settings page
+
+Settings → **伪上下文归档 / Pseudo-context archive**. Edit the embedding endpoint
+and the recall level, test the connection, and see diagnostics for each
+subsystem. Saves go through the Host's `configEditor`, so there is one
+persistence path — the profile's `cordis.patch.yml` — not two.
+
+The API key never comes back over the wire: the page reports whether one is
+stored, and saving with the field blank leaves it unchanged.
 
 ### Semantic recall (optional)
 
@@ -283,7 +337,7 @@ still starts.
 ## Development
 
 ```bash
-npm test              # 532 assertions across 20 files
+npm test              # 619 assertions across 25 files
 node tools/check.mjs  # is it actually hijacking compaction?
 ```
 

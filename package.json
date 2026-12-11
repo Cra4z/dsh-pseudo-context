@@ -1,6 +1,6 @@
 {
   "name": "dsh-pseudo-context",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Lossless out-of-window memory for DeepSeek Harness: archive every turn verbatim, recall on demand.",
   "type": "module",
   "license": "Apache-2.0",
@@ -18,11 +18,13 @@
   ],
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
+    "client.js",
     "lib",
     "cordis.patch.yml",
     "locale/*.json",
@@ -42,9 +44,16 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
     }
   },
-  "comment": "The host package @deepseek-ai/dsh-compaction-basic is resolved at runtime from apply() via dynamic import, not a static dependency: a static import would make this plugin unloadable anywhere that package is absent. Everything else is dependency-free; SQLite comes from node:sqlite, so there is nothing to install.",
+  "comment": "The host package @deepseek-ai/dsh-compaction-basic is resolved at runtime from apply() via dynamic import, not a static dependency: a static import would make this plugin unloadable anywhere that package is absent. Everything else is dependency-free; SQLite comes from node:sqlite, so there is nothing to install. The client half is hand-written to the loader contract rather than compiled, so it stays testable with plain node.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Cra4z/dsh-pseudo-context.git"

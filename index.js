@@ -47,7 +47,12 @@ import { LexicalIndex } from './lib/lexical.js'
 import { cosineTopK, normalize } from './lib/index.js'
 import { installCompactionHook } from './lib/compaction.js'
 import { blocksToText } from './lib/chunker.js'
+import { renderChunk } from './lib/render.js'
 import { EmbeddingClient } from './lib/embed.js'
+import {
+  RECALL_LEVELS, RECALL_TOOL_LEAD, budgetLines, budgetBounds, levelForEffort,
+  AUTO_LEAD, AUTO_PROMPT,
+} from './lib/levels.js'
 
 export const name = 'pseudo-context'
 export const inject = ['tools', 'sessions', 'systemPrompt']
@@ -83,6 +88,36 @@ export const Config = object({
    * the cost of the call).
    */
   modelFreeCompaction: { type: 'boolean', default: true },
+  /**
+   * How hard the model is pushed to consult the archive: 'auto' or a rung.
+   *
+   * ## Why 'auto' is the default
+   *
+   * DSH already asks the user how hard a conversation should work, and the
+   * answer lives in the model picker as a reasoning effort. Asking a second
+   * time — "and how much recall?" — would make the user keep two ladders
+   * consistent by hand, and they would get it wrong, because the right answer
+   * is almost always "the same as the effort I just picked".
+   *
+   * 'auto' reads that effort through the `modelSelection` projection and maps
+   * it onto this ladder. The explicit rungs remain for the cases where the two
+   * genuinely should differ: a `max`-effort conversation that is only chatting,
+   * or a `low`-effort one running a long migration.
+   *
+   * ## Why the ladder matches the reasoning ladder
+   *
+   * Reusing `off` / `low` / `medium` / `high` / `max` means the user learns one
+   * vocabulary. It also makes the mapping legible: turning reasoning up turns
+   * recall up, and the extra `medium` rung keeps that path smooth instead of
+   * jumping from one lookup per ten turns to three.
+   *
+   * See `lib/levels.js` for the budgets and the prompt text behind each rung.
+   */
+  recallLevel: {
+    type: 'string',
+    enum: ['auto', 'off', 'low', 'medium', 'high', 'max'],
+    default: 'auto',
+  },
   /**
    * Policy passed straight through to the compaction backend.
    *
@@ -155,7 +190,21 @@ export async function apply(ctx, config) {
     maxChunkChars: 2000,
     hijackCompaction: true,
     modelFreeCompaction: true,
+    recallLevel: 'high',
     ...(config ?? {}),
+  }
+
+  // Normalise the level. A config file is hand-edited, so a typo must not
+  // silently strip the budget from the prompt: falling back to the default
+  // keeps a working policy, and the warning says what happened.
+  //
+  // 'auto' is valid but is not a key of RECALL_LEVELS — it names a resolution
+  // rule rather than a rung, so it is checked separately.
+  if (cfg.recallLevel !== 'auto' && RECALL_LEVELS[cfg.recallLevel] === undefined) {
+    const given = cfg.recallLevel
+    cfg.recallLevel = 'auto'
+    // warn() is defined below; this note is picked up after it exists.
+    cfg.__levelFallback = given
   }
 
   if (!cfg.enabled) return
@@ -175,6 +224,12 @@ export async function apply(ctx, config) {
     }
   }
 
+  if (cfg.__levelFallback !== undefined) {
+    warn(`pseudo-context: unknown recallLevel ${JSON.stringify(cfg.__levelFallback)}`
+      + ` (expected 'auto' or one of ${Object.keys(RECALL_LEVELS).join(', ')}); using 'auto'`)
+    delete cfg.__levelFallback
+  }
+
   const dir = cfg.storeDir || DEFAULT_DIR()
   const store = await new ArchiveStore(dir).open()
 
@@ -185,15 +240,36 @@ export async function apply(ctx, config) {
    * nothing and the recall code can test one variable instead of a state
    * machine. Probing is deferred to first use: activation must not wait on a
    * network call, and a user who never recalls should never pay for one.
+   *
+   * Reassignable because the settings page can change the endpoint at runtime.
+   * Everything that reads it does so at call time (`embedder !== null`), so a
+   * swap takes effect on the next recall; nothing captures the old instance.
    */
-  const embedder = typeof cfg.embeddingBaseUrl === 'string' && cfg.embeddingBaseUrl.trim().length > 0
-    ? new EmbeddingClient({
-      baseUrl: cfg.embeddingBaseUrl,
-      apiKey: cfg.embeddingApiKey,
-      model: cfg.embeddingModel,
-      dim: cfg.embeddingDim,
-    }, { warn })
-    : null
+  let embedder = null
+
+  /**
+   * The mounted compaction backend, or null when none was found.
+   *
+   * Declared here rather than at the mount site because the settings page's
+   * diagnostics read it long after that block closes. Its absence is exactly
+   * what makes interception fail silently, so it has to be observable.
+   */
+  let mountedBackend = null
+
+  /** Rebuild the embedding client from the current config. */
+  function rebuildEmbedder() {
+    const configured = typeof cfg.embeddingBaseUrl === 'string' && cfg.embeddingBaseUrl.trim().length > 0
+    embedder = configured
+      ? new EmbeddingClient({
+        baseUrl: cfg.embeddingBaseUrl,
+        apiKey: cfg.embeddingApiKey,
+        model: cfg.embeddingModel,
+        dim: cfg.embeddingDim,
+      }, { warn })
+      : null
+  }
+
+  rebuildEmbedder()
 
   /**
    * Record what this activation actually received.
@@ -1068,7 +1144,7 @@ export async function apply(ctx, config) {
      *      the registration without that gate.
      */
     const backend = await mountBackend()
-    const mountedBackend = backend.mounted
+    mountedBackend = backend.mounted
 
     /**
      * Wrap every already-mounted engine in place —always, including when the
@@ -1317,19 +1393,290 @@ export async function apply(ctx, config) {
     return [...byKey.values()].sort((a, b) => b.score - a.score).slice(0, k)
   }
 
+  // ---------------------------------------------------------------- budget
+
+  /**
+   * Recall spend per conversation, in the current window.
+   *
+   * ## Why this is tracked here rather than read from the session log
+   *
+   * The session log already records every `tool/call`, so the count is derivable
+   * — but only by re-reading and re-counting the whole log on every assembly,
+   * which is the opposite of what a prompt section (evaluated per turn) can
+   * afford. A counter keyed by session id costs one map lookup.
+   *
+   * The tradeoff is that this is process-local: a restart forgets how much was
+   * spent. That errs in the direction of giving the model its allowance back,
+   * which is the safe direction — under-counting usage is a few extra lookups,
+   * over-counting would silently starve recall for the rest of the window.
+   *
+   * ## Why turns, not steps
+   *
+   * `sessionStats` counts both, and steps are the finer unit. Turns are used
+   * because the budget is shown to the model as a rate a person could sanity
+   * check ("3 in 10 turns"), and because a single turn with twelve tool calls
+   * should not exhaust a window that the user thinks of as ten exchanges.
+   */
+  const recallSpend = new Map()
+
+  /**
+   * Where the current conversation stands against its budget.
+   *
+   * Returns undefined when the turn count is unavailable — a projection that has
+   * not folded yet, or a host without the stats unit. Callers then state the
+   * rate without a remaining count rather than inventing one.
+   *
+   * `used` is reported alongside the bounds so a caller can work out what part
+   * of the floor is still owed. The ceiling and floor come from
+   * {@link budgetBounds}, which is the single place the two are reconciled.
+   *
+   * @param {string} sessionId
+   * @returns {{used: number, remaining: number | null, windowTurns: number,
+   *   bounds: {ceiling: number | null, floor: number, window: number}} | undefined}
+   */
+  function budgetUsage(sessionId) {
+    const level = levelInForce(sessionId)
+    const turns = turnsOf(sessionId)
+    if (turns === undefined) return undefined
+    // Windows are aligned to the turn count, so "10 turns" means turns 1–10,
+    // 11–20, and so on — a window the user can reason about, not a sliding one
+    // that depends on when the conversation started being watched.
+    const windowTurns = turns % level.window
+    const key = `${sessionId}#${Math.floor(turns / level.window)}`
+    const used = recallSpend.get(key) ?? 0
+    const bounds = budgetBounds(level, effortOf(sessionId))
+    // A null ceiling means `off`: there is no remainder to compute, and `null`
+    // keeps that distinct from "0 left", which is a real exhausted budget.
+    const remaining = bounds.ceiling === null ? null : bounds.ceiling - used
+    return { used, remaining, windowTurns, bounds }
+  }
+
+  /**
+   * Charge one recall to the current window.
+   *
+   * Never blocks: going over budget is a prompt-level constraint, not a
+   * refusal. A model that has already decided the lookup matters is more likely
+   * to be right about that than a counter is, and silently returning nothing
+   * would turn a budget into a data-loss bug.
+   *
+   * @param {string} sessionId
+   */
+  function chargeRecall(sessionId) {
+    const level = levelInForce(sessionId)
+    const turns = turnsOf(sessionId)
+    if (turns === undefined) return
+    const key = `${sessionId}#${Math.floor(turns / level.window)}`
+    recallSpend.set(key, (recallSpend.get(key) ?? 0) + 1)
+  }
+
+  /**
+   * The turn count for a session, from the `sessionStats` projection.
+   *
+   * Undefined rather than 0 when unavailable: 0 is a real answer for a session
+   * with no closed turn yet, and conflating the two would report "10 turns in"
+   * for a projection that has simply not loaded.
+   *
+   * @param {string} sessionId
+   * @returns {number | undefined}
+   */
+  function turnsOf(sessionId) {
+    try {
+      const registry = ctx.get?.('sessionProjections')
+      if (registry === undefined || typeof registry.stateOf !== 'function') return undefined
+      const session = ctx.get?.('sessions')?.get?.(sessionId)
+      if (session === undefined) return undefined
+      const stats = registry.stateOf(session, 'sessionStats')
+      const turns = stats?.turns
+      return typeof turns === 'number' && Number.isFinite(turns) ? turns : undefined
+    } catch {
+      // A projection that throws is a host problem; recall must still work.
+      return undefined
+    }
+  }
+
+  /**
+   * The reasoning effort this conversation is currently set to.
+   *
+   * ## Where it comes from
+   *
+   * `modelSelection` is a DSH session projection: it folds the conversation log
+   * into `{ lastUsed, pending }`, each a `{ provider, model, reasoningEffort }`.
+   * `lastUsed` is what the most recent recorded model request actually used, so
+   * it is the effort in force rather than one merely selected.
+   *
+   * `pending` is preferred when present: the user may have switched effort in
+   * the picker without a request having gone out yet, and the archive policy
+   * should follow what they just chose, not what ran a moment ago.
+   *
+   * Undefined when the projection has not folded, when no request has been
+   * recorded, or when the adapter defaulted the effort and recorded nothing —
+   * all of which are legitimate states that must not be guessed at.
+   *
+   * @param {string} sessionId
+   * @returns {string | undefined}
+   */
+  function effortOf(sessionId) {
+    try {
+      const registry = ctx.get?.('sessionProjections')
+      if (registry === undefined || typeof registry.stateOf !== 'function') return undefined
+      const session = ctx.get?.('sessions')?.get?.(sessionId)
+      if (session === undefined) return undefined
+      const selection = registry.stateOf(session, 'modelSelection')
+      const effort = selection?.pending?.reasoningEffort
+        ?? selection?.lastUsed?.reasoningEffort
+      return typeof effort === 'string' && effort.length > 0 ? effort : undefined
+    } catch {
+      // A projection that throws is a host problem; the default level stands.
+      return undefined
+    }
+  }
+
+  /**
+   * The recall level in force, resolving `auto` against the conversation.
+   *
+   * Returns `null` when the level cannot be resolved — `auto` is set but no
+   * session was supplied, so the reasoning effort is unknowable. That is a
+   * real state, not a failure, and callers must render it as "follows your
+   * reasoning effort" rather than picking a rung.
+   *
+   * ## Why null rather than a fallback rung
+   *
+   * An earlier version fell back to a fixed rung here, which produced a prompt
+   * that stated one budget while the tool enforced another. The two callers
+   * read the same setting through different seams:
+   *
+   *   - Prompt assembly carries no session identity (`AssembleContext.scope` is
+   *     an opaque key), so it cannot see the reasoning effort.
+   *   - `recall_context` runs with `exec.agent`, whose `id` is the session, so it
+   *     can.
+   *
+   * Guessing in the first case meant the model was told "1 recall per 10 turns"
+   * while the tool counted against "2 per 10 turns" — two policies in one turn,
+   * and the model had no way to know which was real. Returning null lets the
+   * prompt describe the *rule* and lets the tool report the *numbers*, so the
+   * two cannot disagree.
+   *
+   * @param {string | undefined} sessionId
+   * @returns {string | null} a key of `RECALL_LEVELS`, or null when unresolved.
+   */
+  function resolveLevel(sessionId) {
+    if (cfg.recallLevel !== 'auto') return cfg.recallLevel
+    if (sessionId === undefined) return null
+    const effort = effortOf(sessionId)
+    // An effort that is missing is still knowable-enough to resolve: the
+    // conversation simply has not recorded one yet, and `levelForEffort` maps
+    // that to the frugal end. Only the absent *session* makes it unknowable.
+    return levelForEffort(effort)
+  }
+
+  /**
+   * The level object in force, for the same callers as {@link resolveLevel}.
+   *
+   * @param {string | undefined} sessionId
+   * @returns {object | null} null when `auto` is unresolved.
+   */
+  function levelInForce(sessionId) {
+    const key = resolveLevel(sessionId)
+    if (key === null) return null
+    return RECALL_LEVELS[key] ?? RECALL_LEVELS.high
+  }
+
+  /**
+   * A one-line allowance report, appended to every `recall_context` result.
+   *
+   * ## Why the tool reports this and the prompt does not
+   *
+   * Prompt assembly carries no session identity, so the section can only state
+   * the rate. `recall_context` runs with `exec.agent`, which does identify the
+   * conversation — so this is the one place that can honestly say how much of
+   * the window is left.
+   *
+   * It is appended to misses as well as hits, because a miss is precisely when
+   * the model is deciding whether to rephrase and try again, and the cost of
+   * that next attempt is the thing it needs to know.
+   *
+   * Empty string when the turn count is unavailable: saying nothing beats
+   * inventing a number.
+   *
+   * @param {string} sessionId
+   * @returns {string}
+   */
+  function allowanceNote(sessionId) {
+    const usage = budgetUsage(sessionId)
+    if (usage === undefined) return ''
+    const { bounds } = usage
+    // No ceiling means `off`: no policy, so no countdown and no debt. Returning
+    // empty keeps the tool result clean rather than appending a line that says
+    // nothing was measured.
+    if (bounds.ceiling === null) return ''
+    const left = Math.max(0, usage.remaining ?? 0)
+    const owed = Math.max(0, bounds.floor - usage.used)
+    // The floor is reported before the ceiling because it is the obligation that
+    // survives the model's own judgement: a model that has spent nothing still
+    // owes its floor, and saying so here is the only place in the turn cycle
+    // where the debt can be stated with a number attached.
+    const floorNote = owed > 0
+      ? ` Floor: ${owed} more recall(s) owed this ${bounds.window}-turn window —`
+        + ' spend them even if nothing seems to need checking.'
+      : ''
+    if (left === 0) {
+      return `\n\nArchive budget: 0 of ${bounds.ceiling} left in this ${bounds.window}-turn window. `
+        + `Answer from what you can see, and say what you are unsure of rather than guessing.`
+        + floorNote
+    }
+    return `\n\nArchive budget: ${left} of ${bounds.ceiling} left in this ${bounds.window}-turn window.`
+      + floorNote
+  }
+
   // ---------------------------------------------------------------- tools
 
-  ctx.tools.register(tool({
+  /**
+   * Whether the recall tools should be registered at all.
+   *
+   * ## Why this is now always true
+   *
+   * An earlier version withdrew the tools at `off`, reading that rung as "recall
+   * disabled". That was wrong: withdrawing tools made `off` the only setting
+   * that reduced what the model could do, when every other rung only shapes how
+   * hard it is pushed. It also contradicted the archive's premise — the text is
+   * there and reachable — and a model that cannot look is a model that will
+   * reconstruct, which is the failure this plugin exists to prevent.
+   *
+   * `off` now means "no budget arithmetic": no ceiling, no floor. The tools stay
+   * because the capability was never what `off` was turning off.
+   *
+   * The check is kept rather than deleted so that a future rung which genuinely
+   * should withdraw a tool has one place to say so, and so that the `tools` flag
+   * on each level keeps its meaning.
+   *
+   * Unresolved `auto` registers the tools: no rung can withdraw them today, and
+   * refusing to register on an unresolved level would make the tool set depend
+   * on a value this seam cannot see.
+   */
+  const recallToolsOffered = () => levelInForce(undefined)?.tools !== false
+
+  if (recallToolsOffered()) ctx.tools.register(tool({
     name: 'recall_context',
     description:
-      'Search the lossless archive of earlier turns in THIS conversation and return the original text. '
-      + 'Use this when the user refers to something from earlier that is no longer in the visible '
-      + 'history —a decision, an exact number, a file path, an error message. Returns verbatim text, '
-      + 'not a summary. Cheap: it runs against a local index, not the model. '
+      'Search the verbatim archive of THIS conversation and get the original text back. '
+      + (RECALL_TOOL_LEAD[resolveLevel(undefined)] ?? AUTO_LEAD)
+      + 'Specifics are the most dangerous to reconstruct — numbers, paths, versions, error strings, '
+      + 'names — so look those up rather than recalling them. '
+      + 'If a search comes back weak, the wording missed rather than the text being absent: rephrase '
+      + 'with the vocabulary this conversation actually used and try again before concluding. '
+      + 'Cheap — it runs against a local index, not the model. '
+      + 'By default tool-call lines are omitted, since they are ~45% of the archive and rarely answer '
+      + 'the question; pass detail:"full" when the exact command matters. '
       + 'Scoped to the current conversation; other sessions are never searched.',
     parameters: {
       query: { type: 'string', required: true, description: 'What to look for. Natural language or keywords both work.' },
       k: { type: 'number', description: 'How many chunks to return (default 3).' },
+      detail: {
+        type: 'string',
+        enum: ['prose', 'full'],
+        description: 'prose (default) omits tool-call lines and marks how much was withheld; '
+          + 'full returns the chunk byte-for-byte.',
+      },
     },
     output: {
       schema: { type: 'string' },
@@ -1347,6 +1694,13 @@ export async function apply(ctx, config) {
           + 'per-conversation and searching across conversations would leak unrelated history.'
       }
 
+      // Charged before the search, not after: the budget exists to limit how
+      // often the model reaches for the archive, and a lookup that finds nothing
+      // still consumed the turn it was made in. Refunding misses would let a
+      // model retry indefinitely by rephrasing, which is the behaviour the
+      // budget is meant to bound.
+      chargeRecall(sessionId)
+
       const { hits: lex, unreadable } = await recallLexical(args.query, cfg.finalK, sessionId)
       let sem = []
       try {
@@ -1363,30 +1717,46 @@ export async function apply(ctx, config) {
         if (unreadable > 0) {
           return `Found ${unreadable} index match(es) for ${JSON.stringify(args.query)}, but their `
             + `archived text could not be read —the archive files are missing or truncated. `
-            + `This is a storage fault, not an empty result.`
+            + `This is a storage fault, not an empty result.` + allowanceNote(sessionId)
         }
         const own = store.keysForSession(sessionId).size
         return `No archived turn in this conversation matched ${JSON.stringify(args.query)}. `
-          + `This conversation has ${own} archived chunk(s).`
+          + `This conversation has ${own} archived chunk(s).` + allowanceNote(sessionId)
       }
 
+      const detail = args.detail === 'full' ? 'full' : 'prose'
       const lines = [`Recalled ${hits.length} archived chunk(s) from this conversation —original text, unsummarized:\n`]
+      let withheld = 0
+      let withheldCalls = 0
       for (const h of hits) {
         const tag = h.verified ? '' : ' [CHECKSUM MISMATCH]'
         lines.push(`--- turn ${h.turn} · score ${h.score.toFixed(3)}${tag} ---`)
-        lines.push(h.text)
+        const r = renderChunk(h.text, detail)
+        withheld += r.omittedChars
+        withheldCalls += r.omittedCalls
+        lines.push(r.text)
         lines.push('')
       }
-      return lines.join('\n')
+      // Say it once at the end as well as per chunk: with k=3 the per-chunk
+      // markers are easy to skim past, and the caller should not have to add
+      // them up to learn that a third of the answer is missing.
+      if (detail === 'prose' && withheldCalls > 0) {
+        lines.push(`(${withheldCalls} tool call(s), ${withheld.toLocaleString('en-US')} chars omitted `
+          + `across these results. Call again with detail:'full' for the complete text.)`)
+      }
+      return lines.join('\n') + allowanceNote(sessionId)
     },
   }))
 
-  ctx.tools.register(tool({
+  if (recallToolsOffered()) ctx.tools.register(tool({
     name: 'recall_index',
     description:
-      'List the archive inventory: how many chunks are stored, which turns they came from, and what '
-      + 'the most recent ones are about. Use this to see whether the archive covers the part of the '
-      + 'conversation you are missing before calling recall_context.',
+      'List what the archive of THIS conversation covers: how many chunks are stored, which turns '
+      + 'they came from, and what the most recent ones are about. '
+      + 'Nearly free — it returns an inventory, not text — so there is no reason to hesitate: use it '
+      + 'to learn the turn range and the vocabulary the archive actually uses before searching. '
+      + 'Especially useful when recall_context returns weak hits and you need the right words, or '
+      + 'when you are unsure whether something is even in scope.',
     parameters: {
       limit: { type: 'number', description: 'How many recent chunks to list (default 20).' },
     },
@@ -1473,17 +1843,433 @@ export async function apply(ctx, config) {
 
   // ---------------------------------------------------------------- prompt
 
-  // Tell the model the archive exists. Without this it has no reason to reach
-  // for it and will instead claim the information is unavailable.
+  // Make recall the default move, tuned for minimum distortion.
+  //
+  // ## Why this is deliberately over-eager
+  //
+  // There is no reference point for "how often should recall fire", so a
+  // balanced prompt cannot be written — every wording choice is a guess with
+  // nothing to check it against. The policy is therefore to bias to one end
+  // first: minimise distortion, accept wasted lookups. A wasted lookup costs a
+  // second and a few hundred tokens. A reconstruction costs a confident wrong
+  // answer that the user may never catch, which is the failure this plugin
+  // exists to prevent. Those two costs are not comparable, so the asymmetry
+  // decides the default: when in doubt, look.
+  //
+  // ## Why "check, do not remember"
+  //
+  // The first version said "call `recall_context` before saying you do not
+  // know". That assumes the model notices its own ignorance, and it does not: a
+  // compacted model does not experience a gap, it experiences a question and
+  // produces a plausible answer. Measured on this very conversation — many
+  // compactions in, the assistant had never once called recall unprompted, and
+  // reconstructed instead. So the trigger cannot be "when you do not know"; it
+  // has to be a check the model can actually run on itself before answering.
+  //
+  // ## Order
+  //
+  // 2300 is `SECTION_ORDERS.TOOL_SESSION_QUERY` — the block that already
+  // explains the session-query tool, the closest neighbour in kind. The first
+  // version used 900, which is `FILE_REFERENCE`: it collided with a built-in
+  // section's slot and put an archive notice inside the file-reference
+  // instructions.
   ctx.systemPrompt?.section?.({
     name: 'pseudo-context',
-    order: 900,
-    text:
-      'Earlier turns of this conversation are archived verbatim and remain searchable even after '
-      + 'the visible history has been compacted. When the user refers to something you can no longer '
-      + 'see —a decision, an exact figure, a path, an error —call `recall_context` before saying '
-      + 'you do not know. It returns the original text, not a summary.',
+    order: 2300,
+    // A provider function, not a fixed string: `recallLevel` is editable from
+    // the settings page, and a string captured at activation would freeze the
+    // policy until DSH restarts. The section API evaluates this per assembly,
+    // so a saved change lands on the next turn.
+    //
+    // The remaining allowance is NOT shown here. Assembly carries no session
+    // identity — `AssembleContext.scope` is an opaque key and the provider is
+    // not told which conversation is being assembled — so there is no honest
+    // way to say "2 of 3 left" without guessing which conversation to read.
+    // The running count is reported by `recall_context` itself, which does know
+    // its session.
+    //
+    // Under `auto` this seam also cannot know the *level*: the reasoning effort
+    // lives on the session. So the auto block states the rule and names the tool
+    // as authoritative, rather than picking a rung and stating numbers that the
+    // tool may not enforce. An earlier version picked one and produced a prompt
+    // that contradicted the tool's own countdown.
+    text: () => {
+      const level = levelInForce(undefined)
+      const head = [
+        '## This conversation has a verbatim archive',
+        '',
+        'Earlier turns of THIS conversation are archived word for word and stay searchable after the',
+        'visible history is compacted. A compacted summary is lossy; the archive is not.',
+        '',
+      ]
+      // Unresolved `auto`: describe the rule, defer the numbers to the tool.
+      const policy = level === null
+        ? AUTO_PROMPT
+        : [...level.prompt, '', ...budgetLines(level, undefined, budgetBounds(level, undefined))]
+      return [
+        ...head,
+        ...policy,
+        '',
+        '### The tools',
+        '',
+        '  - `recall_index` — what the archive covers and what recent turns were about. Nearly free: it',
+        '    returns an inventory, not text. Use it to see the turn range and the vocabulary the archive',
+        '    actually uses before searching.',
+        '  - `recall_context` — search by keyword, get original text back. Concrete words beat abstract',
+        '    ones: include identifiers, file paths, numbers, error strings. Runs against a local index,',
+        '    not the model, so it costs no reasoning.',
+        '  - `pseudo_context_status` — whether the archive is healthy and whether semantic recall is on.',
+        '',
+        '### When a search comes back empty',
+        '',
+        'A low score means the wording missed, not that the text is gone. Rephrase with the vocabulary',
+        'this conversation actually used and search again. Try at least two phrasings before',
+        'concluding the archive does not contain it.',
+        '',
+        '### What not to say',
+        '',
+        'Never answer "that is not in my context", "I do not have access to earlier turns", or "I',
+        'cannot see the earlier conversation". All three are false: the archive is right here. Either',
+        'recall the text, or state plainly that you searched and it is not in the archive.',
+      ].join('\n')
+    },
   })
+  // ------------------------------------------------------------- settings
+
+  /**
+   * HTTP surface for the settings page.
+   *
+   * ## Why a route instead of ctx.settings / ctx.configForms
+   *
+   * DSH's own settings forms only expose fields declared .volatile() — those
+   * can be re-read in place. Every field here is read once during activation and
+   * baked into the store, the chunker and the embedding client, so none of them
+   * are volatile and configForms will not offer them.
+   *
+   * The remaining official path is configEditor.edit() on the Host side,
+   * reached from the browser through a generated Remote method. That requires
+   * code generation and a build step, which this package deliberately does not
+   * have: it is a zero-dependency directory install that must stay testable
+   * with plain node.
+   *
+   * So the Host exposes one small route and the browser half is a plain fetch.
+   * The write still goes through configEditor — this route is a transport, not
+   * a second implementation. When configEditor is absent the route reports that
+   * instead of pretending to save.
+   *
+   * ## Security
+   *
+   * The route is same-origin and loopback-only, and refuses a request whose
+   * Origin does not match the server's own. The API key is never returned:
+   * reads report whether one is set, never its value — the same redaction DSH's
+   * own settings wire applies to secret fields.
+   */
+  const SETTINGS_PATH = '/pseudo-context/config'
+
+  /**
+   * Fields the settings page may read and write.
+   *
+   * secret: true fields are write-only over the wire: GET reports
+   * { set: boolean } instead of the value.
+   */
+  const SETTINGS_FIELDS = {
+    embeddingBaseUrl: { type: 'string', secret: false },
+    embeddingApiKey: { type: 'string', secret: true },
+    embeddingModel: { type: 'string', secret: false },
+    embeddingDim: { type: 'number', secret: false },
+    // Enum-typed: the settings page offers the three choices and the route
+    // rejects anything else, so a hand-edited value cannot reach the prompt.
+    // `auto` is a valid stored value but is not a key of RECALL_LEVELS — it
+    // names a resolution rule rather than a rung. Listing only the rungs here
+    // made the settings page unable to save `auto` back, which is the default
+    // and therefore the value a user most often wants to restore.
+    recallLevel: { type: 'enum', secret: false, values: ['auto', ...Object.keys(RECALL_LEVELS)] },
+  }
+
+  /** Coerce one incoming JSON value to a field's type, or report why not. */
+  function coerceSetting(name, spec, raw) {
+    if (spec.type === 'number') {
+      const n = typeof raw === 'string' ? Number(raw) : raw
+      if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > 65536) {
+        return { error: name + ' must be a number between 0 and 65536' }
+      }
+      return { value: Math.trunc(n) }
+    }
+    if (typeof raw !== 'string') return { error: name + ' must be a string' }
+    if (spec.type === 'enum') {
+      if (!spec.values.includes(raw)) {
+        return { error: `${name} must be one of ${spec.values.join(', ')}` }
+      }
+      return { value: raw }
+    }
+    return { value: raw }
+  }
+
+  /** The current values, with secrets reduced to a presence marker. */
+  function readSettings() {
+    const out = {}
+    for (const [name, spec] of Object.entries(SETTINGS_FIELDS)) {
+      const value = cfg[name]
+      if (spec.secret) out[name] = { set: typeof value === 'string' && value.length > 0 }
+      else out[name] = value
+    }
+    return out
+  }
+
+  /**
+   * Everything the settings page needs to answer "is this thing actually working?"
+   *
+   * ## Why this exists
+   *
+   * The plugin fails silently by design: if the embedding endpoint is dead,
+   * recall falls back to lexical search and still returns an answer. That is the
+   * right behaviour for a reply, and the wrong behaviour for a user trying to
+   * find out why recall feels weak. Without a diagnostic, "the plugin is not
+   * running", "the plugin is running but the endpoint is dead", and "the plugin
+   * is working fine and you are asking it the wrong question" are the same
+   * observation from the outside.
+   *
+   * So each check reports its own state and, when it fails, what to do about it.
+   * The page renders them as a list rather than a single green light: one
+   * aggregate status is exactly the thing that hides which part broke.
+   *
+   * @param {boolean} probe - whether to make a network call. Off by default:
+   *   opening a settings page should not cost a round trip to a third party.
+   */
+  async function collectDiagnostics(probe) {
+    const checks = []
+
+    /** Record one check. */
+    const add = (id, state, detail, hint) => {
+      checks.push({ id, state, detail, ...hint === undefined ? {} : { hint } })
+    }
+
+    // 1. Did the Host half activate at all? This route existing proves it did,
+    //    but the activation record carries what config it ran with.
+    add('host', 'ok', 'the plugin is loaded and serving this page')
+
+    // 2. Can configuration be saved in this profile?
+    const entry = ctx.fiber?.entry
+    const editor = ctx.get('configEditor')
+    if (entry === undefined) {
+      add('config', 'fail', 'this profile has no entry for the plugin, so nothing can be saved',
+        'install the plugin as a bundle row, or edit cordis.patch.yml by hand')
+    } else if (editor === undefined) {
+      add('config', 'fail', 'the config editor service is not available, so nothing can be saved',
+        'edit cordis.patch.yml and restart DSH')
+    } else {
+      add('config', 'ok', 'configuration can be saved to this profile')
+    }
+
+    // 3. The compaction hook is the part that actually archives turns. It is
+    //    also the part that fails silently when the host service is missing.
+    const hijack = cfg.hijackCompaction === true
+    if (!hijack) {
+      add('hook', 'warn', 'compaction interception is turned off in the configuration',
+        'set hijackCompaction: true to archive turns before the host summarizes them')
+    } else if (mountedBackend === null) {
+      add('hook', 'fail', 'compaction interception is on, but no compaction service was found at activation',
+        'this host build may not expose one; check activation.json for compactionService')
+    } else {
+      add('hook', 'ok', 'compaction interception is mounted')
+    }
+
+    // 4. The archive itself: is anything in it, and is it readable?
+    try {
+      const { slots: size } = store.stats()
+      if (size === 0) {
+        add('archive', 'warn', 'the archive is empty',
+          'it fills as turns are compacted; a fresh session with no compaction yet has nothing')
+      } else {
+        add('archive', 'ok', size + ' archived chunk(s) in ' + dir)
+      }
+    } catch (error) {
+      add('archive', 'fail', 'the archive could not be read: ' + (error instanceof Error ? error.message : String(error)),
+        'check that the store directory is writable: ' + dir)
+    }
+
+    // 5. Semantic recall. Three distinct states, and conflating them is the
+    //    whole reason this panel exists.
+    if (embedder === null) {
+      add('embedding', 'off', 'no embedding endpoint is configured',
+        'semantic recall is off; recall uses lexical search only. Set an endpoint above to enable it')
+    } else {
+      const described = embedder.describe()
+      if (described.state === 'disabled') {
+        // A previously working client that gave up. The reason is the point.
+        add('embedding', 'fail', 'the endpoint stopped working: ' + (described.reason ?? 'unknown reason'),
+          'recall has fallen back to lexical search. Fix the endpoint above, then test again')
+      } else if (probe) {
+        const ok = await embedder.probe()
+        if (ok) {
+          add('embedding', 'ok', 'endpoint reachable — ' + (described.endpoint ?? '') + ', ' + (described.dim ?? '?') + ' dimensions')
+        } else {
+          add('embedding', 'fail', 'the endpoint did not answer: ' + (embedder.describe().reason ?? 'unknown reason'),
+            'check the URL, the API key and that the model name exists')
+        }
+      } else {
+        add('embedding', 'ok', 'configured — ' + (described.endpoint ?? '') + ' (not probed yet)',
+          'press Test connection to make a request')
+      }
+    }
+
+    return checks
+  }
+
+  /** JSON reply helper. */
+  function sendJson(res, status, body) {
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    })
+    res.end(JSON.stringify(body))
+  }
+
+  /** Read a request body with a hard size cap. */
+  function readBody(req, limit = 64 * 1024) {
+    return new Promise((resolve, reject) => {
+      let size = 0
+      const parts = []
+      req.on('data', (chunk) => {
+        size += chunk.length
+        if (size > limit) { reject(new Error('request body too large')); req.destroy(); return }
+        parts.push(chunk)
+      })
+      req.on('end', () => { resolve(Buffer.concat(parts).toString('utf8')) })
+      req.on('error', reject)
+    })
+  }
+
+  // The settings route needs a web server, but a headless or TUI composition
+  // has none — and no browser to show the page to. Declaring webServer in the
+  // top-level `inject` would make the WHOLE plugin unloadable in those hosts,
+  // which is a much worse failure than a missing settings page.
+  //
+  // So it is a child fiber: `ctx.inject` runs the callback only while the
+  // service is present, and tears the route down cleanly when it goes away.
+  try {
+    ctx.inject(['webServer'], (child) => {
+    const webServer = child.webServer
+    if (webServer?.register) {
+      child.effect(() => webServer.register({
+        kind: 'exact',
+        path: SETTINGS_PATH,
+        handler: async (req, res) => {
+          try {
+            // Same-origin only. A browser always sends Origin on a cross-origin
+            // fetch, and a hostile page cannot forge it.
+            const origin = req.headers.origin
+            if (origin !== undefined) {
+              let expected
+              try { expected = webServer.getOrigin?.() } catch { expected = undefined }
+              if (expected !== undefined && origin !== expected) {
+                sendJson(res, 403, { error: 'cross-origin request refused' })
+                return
+              }
+            }
+
+            if (req.method === 'GET' || req.method === 'HEAD') {
+              const includeProbe = new URL(req.url ?? '/', 'http://x').searchParams.get('probe') === '1'
+              sendJson(res, 200, {
+                fields: SETTINGS_FIELDS,
+                values: readSettings(),
+                semantic: embedder !== null,
+                writable: ctx.get('configEditor') !== undefined && ctx.fiber?.entry !== undefined,
+                diagnostics: await collectDiagnostics(includeProbe),
+              })
+              return
+            }
+
+            if (req.method !== 'POST') { sendJson(res, 405, { error: 'use GET or POST' }); return }
+
+            // Probe mode: build a throwaway client from the values in the body
+            // and ask it for one vector. Nothing is persisted — the point is to
+            // tell the user whether an endpoint works before they commit it.
+            const probe = new URL(req.url ?? '/', 'http://x').searchParams.get('probe') === '1'
+
+            const raw = await readBody(req)
+            let parsed
+            try { parsed = JSON.parse(raw) } catch { sendJson(res, 400, { error: 'body must be JSON' }); return }
+            if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              sendJson(res, 400, { error: 'body must be a JSON object' }); return
+            }
+
+            // Validate everything before writing anything: a half-applied
+            // settings save is worse than a rejected one.
+            const patch = {}
+            for (const [name, value] of Object.entries(parsed)) {
+              const spec = SETTINGS_FIELDS[name]
+              if (spec === undefined) { sendJson(res, 400, { error: 'unknown field "' + name + '"' }); return }
+              const got = coerceSetting(name, spec, value)
+              if (got.error !== undefined) { sendJson(res, 400, { error: got.error }); return }
+              patch[name] = got.value
+            }
+            if (Object.keys(patch).length === 0) { sendJson(res, 400, { error: 'no fields to write' }); return }
+
+            if (probe) {
+              const merged = { ...cfg, ...patch }
+              if (merged.embeddingApiKey === undefined || merged.embeddingApiKey === '') {
+                sendJson(res, 400, { error: 'no API key configured' })
+                return
+              }
+              if (typeof merged.embeddingBaseUrl !== 'string' || merged.embeddingBaseUrl.trim() === '') {
+                sendJson(res, 400, { error: 'no endpoint configured' })
+                return
+              }
+              const probeClient = new EmbeddingClient({
+                baseUrl: merged.embeddingBaseUrl,
+                apiKey: merged.embeddingApiKey,
+                model: merged.embeddingModel,
+                dim: merged.embeddingDim,
+              }, { warn })
+              const vector = await probeClient.embed('pseudo-context connection probe')
+              if (vector === null) {
+                sendJson(res, 502, { error: probeClient.reason ?? 'the endpoint returned no vector' })
+                return
+              }
+              sendJson(res, 200, { ok: true, dim: vector.length })
+              return
+            }
+
+            const entry = ctx.fiber?.entry
+            const editor = ctx.get('configEditor')
+            if (entry === undefined || editor === undefined) {
+              sendJson(res, 409, {
+                error: 'configuration cannot be saved in this profile',
+                hint: 'edit cordis.patch.yml and restart DSH instead',
+              })
+              return
+            }
+
+            // Merge onto the row's complete config, so fields this page does
+            // not manage survive the write.
+            await editor.edit(entry, (current) => ({ ...current, ...patch }))
+
+            // Reflect the new values in this process. The embedding client is
+            // rebuilt so a saved endpoint takes effect without a restart.
+            //
+            // `recallLevel` needs no rebuild: the prompt section reads it
+            // through a provider function and the tool description is built
+            // from it on each assembly, so the next turn sees the new policy.
+            // The store and chunker are unaffected by all five fields.
+            Object.assign(cfg, patch)
+            rebuildEmbedder()
+
+            sendJson(res, 200, { ok: true, values: readSettings(), semantic: embedder !== null })
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            warn('settings route failed: ' + message)
+            if (!res.headersSent) sendJson(res, 500, { error: message })
+            else res.end()
+          }
+        },
+      }), 'pseudo-context: settings route')
+    }
+    })
+  } catch (error) {
+    warn('settings route not registered: ' + (error instanceof Error ? error.message : String(error)))
+  }
+
 }
 
 export default { name, inject, Config, apply }

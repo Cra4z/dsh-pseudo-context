@@ -64,6 +64,46 @@ Set these in the plugin's row in `cordis.patch.yml`:
 | `maxInjectChars` | `4000` | Cap for automatic injection |
 | `autoArchive` | `true` | Archive turns as they complete |
 | `maxChunkChars` | `2000` | Split larger turns on paragraph boundaries |
+| `recallLevel` | `'auto'` | How hard the model is pushed to consult the archive |
+
+### Recall effort
+
+`recallLevel` has two halves. A **ceiling** is the most lookups allowed in a
+window of turns; a **floor** is the fewest, and the floor is required rather
+than suggested.
+
+The ceiling is what you set. The floor is derived from the conversation's
+reasoning effort, so it rises when the task gets harder — and it does so without
+you touching this setting.
+
+| Level | Ceiling | Floor at that reasoning effort |
+|---|---|---|
+| `off` | none | none |
+| `low` | 1 per 10 turns | 0 |
+| `medium` | 2 per 10 turns | 1 |
+| `high` | 3 per 10 turns | 1 |
+| `max` | 1 per turn | 2 |
+
+`auto` (the default) follows the reasoning effort for both halves.
+
+The floor is not a second opinion about when to look. It is a guarantee about how
+rarely the model may *not* look, which is a different claim and one that does not
+depend on the model knowing anything about itself. A ceiling alone is satisfied
+by never consulting the archive, and a model that never consults it never errors
+— it just drifts, plausibly and wrongly.
+
+`off` is not "recall disabled": it removes the policy, not the capability. The
+tools stay registered and the model decides for itself, which is what a rung
+named `off` should mean.
+
+### Settings page
+
+Settings → 伪上下文归档. The page writes through the Host's `configEditor` to the
+profile's `cordis.patch.yml`, so there is one persistence path. It also reports
+per-subsystem diagnostics and can probe the embedding endpoint on demand.
+
+The API key is never returned: the page reports whether one is stored, and a
+blank field on save means "leave it unchanged".
 
 ## Storage layout
 

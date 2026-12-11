@@ -1,12 +1,28 @@
+# dsh-pseudo-context — profile patch
+#
+# Installed as a bundle, this file is applied when the plugin is added to a
+# profile. Everything here is a default: change the values, or override them in
+# the profile's own cordis.patch.yml.
 - insert:
     - id: dsh-pseudo-context
       name: 'dsh-pseudo-context'
       config:
         enabled: true
-        storeDir: ''
-        recallK: 8
-        finalK: 3
+        storeDir: ''          # empty = ~/.dsh/pseudo-context
+        recallK: 8            # candidates considered before re-ranking
+        finalK: 3             # chunks returned by recall_context
         autoArchive: true
         maxChunkChars: 2000
         hijackCompaction: true
         modelFreeCompaction: true
+        # How hard the model is pushed to consult the archive.
+        #   auto   (default) follow the conversation's reasoning effort
+        #   off    no ceiling, no floor — the tools stay available
+        #   low    at most 1 recall per 10 turns
+        #   medium at most 2 per 10 turns
+        #   high   at most 3 per 10 turns
+        #   max    at most 1 per turn
+        # The floor (how many recalls are *required* per window) comes from the
+        # reasoning effort, not from this value, so a harder task is checked more
+        # often even if this is left alone.
+        recallLevel: auto

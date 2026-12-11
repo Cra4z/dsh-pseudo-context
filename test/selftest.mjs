@@ -147,7 +147,8 @@ async function main() {
     const long = Array.from({ length: 30 }, (_, i) => `段落 ${i}：` + 'x'.repeat(150)).join('\n\n')
     const pieces = splitChunks(long, 800)
     check(`长文本切成 ${pieces.length} 块`, pieces.length > 1)
-    check('切分不丢内容', pieces.join('\n\n') === long)
+    // join('') — see blocks.mjs: the splitter slices, never consumes separators.
+    check('切分不丢内容', pieces.join('') === long)
     check('短文本不切', splitChunks('短', 800).length === 1)
 
     console.log('\n== 内容块展平 ==')

@@ -68,6 +68,13 @@ const PATTERNS = [
   [/专家卸载|显存|Q3_K_M|Q5_K_M/g, 'domain term'],
   [/C:\\\\?Users\\\\?[A-Za-z]+/g, 'user path'],
   [/sk-[A-Za-z0-9]{10,}/g, 'API key shape'],
+  // Session ids are user data. A real one pasted into a bug report is someone's
+  // conversation identifier, and it is exactly the kind of detail that gets
+  // copied out of a log without being noticed — this rule exists because one did.
+  [/session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, 'session id'],
+  // Windows user paths in any drive, not just C:, and the POSIX form too.
+  [/\b[A-Za-z]:\\\\?Users\\\\?[A-Za-z0-9._-]+/g, 'user path'],
+  [/\/(?:home|Users)\/[A-Za-z0-9._-]+\/(?:Documents|AppData|\.dsh)/g, 'user path'],
 ]
 // Public product names that legitimately appear in a supported-endpoint list.
 const ALLOWED = new Set(['SiliconFlow', 'trae'])

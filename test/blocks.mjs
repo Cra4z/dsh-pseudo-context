@@ -75,7 +75,10 @@ console.log('\n== 分块 ==')
 const long = Array.from({ length: 20 }, (_, i) => `段落${i} ` + 'x'.repeat(120)).join('\n\n')
 const pieces = splitChunks(long, 600)
 check('长文本被切开', pieces.length > 1, true)
-check('切分不丢内容', pieces.join('\n\n'), long)
+// join(''), not join('\n\n'): splitChunks slices and never consumes a
+  // separator, so the pieces concatenate byte-for-byte. The old assertion
+  // assumed separators were eaten, which hid a 2-byte loss.
+  check('切分不丢内容', pieces.join(''), long)
 
 console.log('\n' + '='.repeat(50))
 console.log(`通过 ${pass} / 失败 ${fail}`)

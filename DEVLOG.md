@@ -514,7 +514,7 @@ The manifest read `Turns 0–0 were condensed`. Compaction *was* being hijacked
 
 A user pointed this out twice, and the second time corrected my misattribution:
 
-> but no, in session-eafb3619-0201-4468-8c7d-143f6b428675 I had it fully recover
+> but no, in session-<id redacted> I had it fully recover
 > every time
 
 > but I see it says Turns 1–7 were condensed?
@@ -788,3 +788,139 @@ What actually helped, versus what the log claimed:
 
 The status file answers "what did I think happened". These answer "what actually
 happened". When they disagree, believe the second one.
+---
+
+## 2026-12-07 — Recall levels: the prompt and the tool told different stories
+
+### Symptom
+
+Under the default `auto` level, the system prompt stated one budget and the tool
+enforced another. The prompt said "1 recall per 10 turns"; the footer of a
+`recall_context` result said "1 of 2 left". Both numbers were produced by the
+same setting in the same turn.
+
+### Root cause
+
+`auto` resolves the level from the conversation's reasoning effort, and the two
+callers read that effort through different seams:
+
+- **Prompt assembly** carries no session identity. `AssembleContext` exposes only
+  an opaque `scope` key, so `effortOf()` had no session to read.
+- **`recall_context`** runs with `exec.agent`, whose `id` is the `SessionId`, so
+  it could.
+
+The prompt side handled the missing session by falling back:
+
+```js
+const effort = sessionId === undefined ? undefined : effortOf(sessionId)
+return levelForEffort(effort)   // undefined -> 'low' -> budget 1/10
+```
+
+The tool side resolved the real effort (`low`), which `levelForEffort` maps to
+`medium` (`2/10`) — deliberately, so that low reasoning still gets a working
+check. Two different rungs, one turn, and the model had no way to tell which was
+real.
+
+### Fix
+
+Return `null` instead of a fallback rung, and let the prompt state the *rule*
+while the tool reports the *numbers*:
+
+```js
+if (cfg.recallLevel !== 'auto') return cfg.recallLevel
+if (sessionId === undefined) return null   // genuinely unknowable here
+```
+
+`AUTO_PROMPT` then says the budget follows the reasoning effort and names
+`recall_context` as authoritative, because that call is computed from the real
+conversation. The two can no longer disagree, because the prompt stops claiming
+a number at all.
+
+### What the first fix got wrong
+
+The first attempt was to make the prompt side guess *better* — pick `high`
+instead of `low`, on the theory that it was "close enough". That is the same bug
+with a smaller gap: any fixed rung in the prompt can contradict the tool. The
+right move was to stop asserting a number, not to assert a more accurate one.
+
+### Verification
+
+`test/recall-levels.mjs` asserts that the auto block prints no countdown and no
+rate, and that it names the tool as authoritative. A regression here would show
+up as a number appearing in the prompt block.
+
+---
+
+## 2026-12-07 — The settings route could not save its own default
+
+### Symptom
+
+`POST /pseudo-context/config {"recallLevel":"auto"}` returned
+`400 unknown value`. The other five levels saved fine.
+
+### Root cause
+
+The enum was built from the rung table:
+
+```js
+values: Object.keys(RECALL_LEVELS)   // off, low, medium, high, max
+```
+
+`auto` is not a rung — it names a resolution rule — so it was absent. The
+default was therefore the one value the settings page could not restore.
+
+### Fix
+
+```js
+values: ['auto', ...Object.keys(RECALL_LEVELS)]
+```
+
+### Note on a false alarm
+
+A report claimed the settings page never persisted anything, based on finding no
+`recallLevel` in any `.dsh` yml and the plugin's `activation.json` showing all
+defaults. That conclusion was wrong, and the mistake is worth recording.
+
+The route writes through `configEditor.edit(entry)`, which persists to the
+**profile's** `cordis.patch.yml`
+(`~/.dsh/profiles/<name>/cordis.patch.yml`) — not to the plugin package's own
+`cordis.patch.yml`, which is an install-time default template that is never
+rewritten. The search had covered `.dsh` but the file had genuinely not been
+written yet, because nothing had been saved at that point.
+
+Verified by posting a value and watching the profile file change at the expected
+line, then restoring it.
+
+---
+
+## 2026-12-07 — The test runner under-counted by 61 assertions
+
+### Symptom
+
+`npm test` reported `25 files, 558 pass, 0 fail`, but four files showed
+`0 pass` despite exiting 0.
+
+### Root cause
+
+The runner parsed two summary formats and missed a third:
+
+- Chinese: `通过 12 / 失败 0`
+- English: `12 passed, 0 failed`
+- `node --test`: `ℹ pass 21` / `ℹ fail 0`
+
+Every test written against `node:test` emits the third one, so
+`recall-levels`, `settings-client`, `settings-diagnostics` and
+`settings-route` were counted as zero.
+
+### Fix
+
+Match the `pass N` / `fail N` labels directly, requiring the line to end after
+the number so a per-test line containing the word cannot match.
+
+### Why this mattered
+
+A counter that under-reports is worse than no counter: it looks like coverage
+while hiding it. The comment already in the file warned about exactly this
+failure mode in the other direction — the fix had simply missed one format.
+
+Corrected total: **619 assertions across 25 files**.

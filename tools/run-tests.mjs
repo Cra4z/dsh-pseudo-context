@@ -31,10 +31,16 @@ const dir = 'test'
  * `*-probe.mjs` and `cordis-loader.mjs` are diagnostics that need a live
  * harness: they exit 0 without printing a summary, so including them silently
  * inflates the file count while contributing no assertions.
+ *
+ * `temp.mjs` is a helper the tests import, not a test. Running it as one printed
+ * "0 pass" and made the file count look better than the assertion count
+ * justified — the same kind of quiet miscount this project has been bitten by
+ * before.
  */
 const isTest = (f) => f.endsWith('.mjs')
   && !f.endsWith('-probe.mjs')
   && f !== 'cordis-loader.mjs'
+  && f !== 'temp.mjs'
 
 const files = readdirSync(dir).filter(isTest).sort()
 
@@ -64,14 +70,29 @@ for (const f of files) {
   }
 
   const text = `${out.stdout ?? ''}${out.stderr ?? ''}`
-  // Two summary formats exist in this suite: the Chinese one from the original
-  // tests and the English one from the ones written later. Parsing only the
-  // first silently counted four files as `0 pass` while their assertions
-  // actually ran and passed — the total was wrong in the reassuring direction,
-  // which is the worst way for a counter to be wrong.
+  // Three summary formats exist in this suite, and all three have to be parsed
+  // or the total silently under-counts:
+  //
+  //   - the Chinese summary from the original tests:  通过 12 / 失败 0
+  //   - the English summary from later tests:         12 passed, 0 failed
+  //   - `node --test`'s own reporter:                 ℹ pass 21 / ℹ fail 0
+  //
+  // The third one is what every test written against `node:test` emits, and it
+  // was missing here: four files reported `0 pass` while their assertions ran
+  // and passed. A counter that under-reports is worse than no counter, because
+  // it looks like coverage while hiding it.
   const zh = text.match(/通过\s+(\d+)\s*\/\s*失败\s+(\d+)/)
   const en = text.match(/(\d+)\s+passed,\s+(\d+)\s+failed/)
-  const m = zh ?? en
+  // `node --test` prints its summary as `ℹ pass 21` / `ℹ fail 0`. Matching the
+  // label rather than the prefix keeps this working if the reporter's bullet
+  // changes; requiring the line to end after the number avoids catching a
+  // per-test line that happens to contain the word.
+  const tapPass = text.match(/^\W*pass\s+(\d+)\s*$/m)
+  const tapFail = text.match(/^\W*fail\s+(\d+)\s*$/m)
+  const tap = tapPass !== null && tapFail !== null
+    ? [null, tapPass[1], tapFail[1]]
+    : null
+  const m = zh ?? en ?? tap
   const pass = m ? Number(m[1]) : 0
   const fail = m ? Number(m[2]) : 0
   const exitOk = out.status === 0

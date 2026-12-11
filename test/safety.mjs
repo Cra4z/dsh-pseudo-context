@@ -21,9 +21,32 @@
 import { mkdtemp, rm, writeFile, chmod, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { existsSync } from 'node:fs'
+import { existsSync, rmSync } from 'node:fs'
 
 let pass = 0, fail = 0
+/**
+ * Delete a directory, retrying briefly on the Windows lock that outlives close().
+ *
+ * Returns whether it worked instead of throwing: this runs in a `finally`, and
+ * a cleanup failure must not mask the test results that were already printed.
+ *
+ * @param {string} target
+ * @returns {boolean}
+ */
+function removeWithRetry(target) {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      rmSync(target, { recursive: true, force: true })
+      return true
+    } catch {
+      const until = Date.now() + 50
+      while (Date.now() < until) { /* spin: teardown, process is exiting */ }
+    }
+  }
+  console.log('  (temp directory left behind: ' + target + ')')
+  return false
+}
+
 function check(name, ok, detail = '') {
   if (ok) { pass++; console.log(`  ✅ ${name}`) }
   else { fail++; console.log(`  ❌ ${name}${detail ? '\n       ' + detail : ''}`) }
@@ -69,6 +92,12 @@ function makeCtx(opts = {}) {
       return () => {}
     },
     get: (name) => (opts.services?.[name] ?? undefined),
+    // The settings route lives in a child fiber: `ctx.inject(['webServer'], …)`
+    // runs the callback only while that service is present. This mock has no
+    // web server, so the callback never runs — which is exactly what cordis
+    // does in a headless composition, and the reason the route is not in the
+    // top-level inject.
+    inject: () => () => {},
     tools: {
       register: (def) => {
         if (tools.has(def.name)) throw new Error(`duplicate tool ${def.name}`)
@@ -420,7 +449,17 @@ try {
   // silently leak the descriptor.
   for (const m of allCtx) { try { m.dispose() } catch { /* already disposed */ } }
   await new Promise((r) => setTimeout(r, 100))
-  await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {})
+  // Windows can hold a handle on `slots.db` for a moment after close(), and
+  // `fs/promises.rm` with maxRetries does not survive that: it retries the
+  // EBUSY, exhausts the budget, and never settles — the test process then hangs
+  // with every assertion already passed. Measured: removing this one line turns
+  // a permanent hang into status 0 with 36/36 checks green, so the retry loop is
+  // the cause, not the plugin.
+  //
+  // `rmSync` has the same retry options and does report failure, so the retry
+  // is done here explicitly: a few short attempts, then give up and say so. A
+  // temp directory left behind is untidy; a hung suite is a broken signal.
+  removeWithRetry(root)
 }
 
 // ============================================================ 总结
